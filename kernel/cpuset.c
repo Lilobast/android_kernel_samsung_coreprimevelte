@@ -77,6 +77,7 @@ struct cpuset {
 
 	unsigned long flags;		/* "unsigned long" so bitops work */
 	cpumask_var_t cpus_allowed;	/* CPUs allowed to tasks in cpuset */
+	cpumask_var_t cpus_requested;	/* CPUs written by userspace, kept over hotplug */
 	nodemask_t mems_allowed;	/* Memory Nodes allowed to tasks */
 
 	/*
@@ -907,6 +908,7 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 			  const char *buf)
 {
 	struct ptr_heap heap;
+	cpumask_t requested;
 	int retval;
 	int is_load_balanced;
 
@@ -921,19 +923,28 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 	 * with tasks have cpus.
 	 */
 	if (!*buf) {
+		cpumask_clear(&requested);
 		cpumask_clear(trialcs->cpus_allowed);
 	} else {
-		retval = cpulist_parse(buf, trialcs->cpus_allowed);
+		retval = cpulist_parse(buf, &requested);
 		if (retval < 0)
 			return retval;
 
-		if (!cpumask_subset(trialcs->cpus_allowed, cpu_active_mask))
+		/* CPUs which are offline now are used once they are back */
+		if (!cpumask_subset(&requested, cpu_possible_mask))
+			return -EINVAL;
+		if (!cpumask_and(trialcs->cpus_allowed, &requested,
+				 cpu_active_mask))
 			return -EINVAL;
 	}
 
 	/* Nothing to do if the cpus didn't change */
-	if (cpumask_equal(cs->cpus_allowed, trialcs->cpus_allowed))
+	if (cpumask_equal(cs->cpus_allowed, trialcs->cpus_allowed)) {
+		mutex_lock(&callback_mutex);
+		cpumask_copy(cs->cpus_requested, &requested);
+		mutex_unlock(&callback_mutex);
 		return 0;
+	}
 
 	retval = validate_change(cs, trialcs);
 	if (retval < 0)
@@ -947,6 +958,7 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 
 	mutex_lock(&callback_mutex);
 	cpumask_copy(cs->cpus_allowed, trialcs->cpus_allowed);
+	cpumask_copy(cs->cpus_requested, &requested);
 	mutex_unlock(&callback_mutex);
 
 	update_tasks_cpumask_hier(cs, true, &heap);
@@ -1926,8 +1938,15 @@ cpuset_css_alloc(struct cgroup_subsys_state *parent_css)
 		return ERR_PTR(-ENOMEM);
 	}
 
+	if (!alloc_cpumask_var(&cs->cpus_requested, GFP_KERNEL)) {
+		free_cpumask_var(cs->cpus_allowed);
+		kfree(cs);
+		return ERR_PTR(-ENOMEM);
+	}
+
 	set_bit(CS_SCHED_LOAD_BALANCE, &cs->flags);
 	cpumask_clear(cs->cpus_allowed);
+	cpumask_clear(cs->cpus_requested);
 	nodes_clear(cs->mems_allowed);
 	fmeter_init(&cs->fmeter);
 	cs->relax_domain_level = -1;
@@ -1983,6 +2002,7 @@ static int cpuset_css_online(struct cgroup_subsys_state *css)
 	mutex_lock(&callback_mutex);
 	cs->mems_allowed = parent->mems_allowed;
 	cpumask_copy(cs->cpus_allowed, parent->cpus_allowed);
+	cpumask_copy(cs->cpus_requested, parent->cpus_requested);
 	mutex_unlock(&callback_mutex);
 out_unlock:
 	mutex_unlock(&cpuset_mutex);
@@ -2014,8 +2034,28 @@ static void cpuset_css_free(struct cgroup_subsys_state *css)
 {
 	struct cpuset *cs = css_cs(css);
 
+	free_cpumask_var(cs->cpus_requested);
 	free_cpumask_var(cs->cpus_allowed);
 	kfree(cs);
+}
+
+/* As for the cpu cgroup: Android's system_server sorts the app threads */
+static int cpuset_allow_attach(struct cgroup_subsys_state *css,
+			       struct cgroup_taskset *tset)
+{
+	const struct cred *cred = current_cred(), *tcred;
+	struct task_struct *task;
+
+	cgroup_taskset_for_each(task, css, tset) {
+		tcred = __task_cred(task);
+
+		if ((current != task) && !capable(CAP_SYS_NICE) &&
+		    !uid_eq(cred->euid, tcred->uid) &&
+		    !uid_eq(cred->euid, tcred->suid))
+			return -EACCES;
+	}
+
+	return 0;
 }
 
 struct cgroup_subsys cpuset_subsys = {
@@ -2024,6 +2064,7 @@ struct cgroup_subsys cpuset_subsys = {
 	.css_online = cpuset_css_online,
 	.css_offline = cpuset_css_offline,
 	.css_free = cpuset_css_free,
+	.allow_attach = cpuset_allow_attach,
 	.can_attach = cpuset_can_attach,
 	.cancel_attach = cpuset_cancel_attach,
 	.attach = cpuset_attach,
@@ -2044,8 +2085,11 @@ int __init cpuset_init(void)
 
 	if (!alloc_cpumask_var(&top_cpuset.cpus_allowed, GFP_KERNEL))
 		BUG();
+	if (!alloc_cpumask_var(&top_cpuset.cpus_requested, GFP_KERNEL))
+		BUG();
 
 	cpumask_setall(top_cpuset.cpus_allowed);
+	cpumask_setall(top_cpuset.cpus_requested);
 	nodes_setall(top_cpuset.mems_allowed);
 
 	fmeter_init(&top_cpuset.fmeter);
@@ -2100,8 +2144,9 @@ static void remove_tasks_in_empty_cpuset(struct cpuset *cs)
  */
 static void cpuset_hotplug_update_tasks(struct cpuset *cs)
 {
-	static cpumask_t off_cpus;
+	static cpumask_t new_cpus;
 	static nodemask_t off_mems;
+	bool cpus_updated;
 	bool is_empty;
 	bool sane = cgroup_sane_behavior(cs->css.cgroup);
 
@@ -2119,11 +2164,14 @@ retry:
 		goto retry;
 	}
 
-	cpumask_andnot(&off_cpus, cs->cpus_allowed, top_cpuset.cpus_allowed);
+	/* parents first (pre-order walk): the parent's mask is up to date */
+	cpumask_and(&new_cpus, cs->cpus_requested,
+		    parent_cs(cs)->cpus_allowed);
+	cpus_updated = !cpumask_equal(&new_cpus, cs->cpus_allowed);
 	nodes_andnot(off_mems, cs->mems_allowed, top_cpuset.mems_allowed);
 
 	mutex_lock(&callback_mutex);
-	cpumask_andnot(cs->cpus_allowed, cs->cpus_allowed, &off_cpus);
+	cpumask_copy(cs->cpus_allowed, &new_cpus);
 	mutex_unlock(&callback_mutex);
 
 	/*
@@ -2133,7 +2181,7 @@ retry:
 	 * the tasks in it will be migrated to an ancestor.
 	 */
 	if ((sane && cpumask_empty(cs->cpus_allowed)) ||
-	    (!cpumask_empty(&off_cpus) && !cpumask_empty(cs->cpus_allowed)))
+	    (cpus_updated && !cpumask_empty(cs->cpus_allowed)))
 		update_tasks_cpumask(cs, NULL);
 
 	mutex_lock(&callback_mutex);
