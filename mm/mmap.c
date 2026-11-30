@@ -2205,6 +2205,8 @@ int expand_downwards(struct vm_area_struct *vma,
 		return -ENOMEM;
 
 	address &= PAGE_MASK;
+	if (address < mmap_min_addr)
+		return -EPERM;
 	error = security_mmap_addr(address);
 	if (error)
 		return error;
