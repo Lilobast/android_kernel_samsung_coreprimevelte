@@ -35,8 +35,11 @@ comma = ,
 
 CHECKFLAGS	+= -D__aarch64__
 
+# The PXA1908 is a Cortex-A53 r0p2: the kernel itself needs the workarounds, too.
+KBUILD_CFLAGS	+= $(call cc-option,-mfix-cortex-a53-835769)
 ifeq ($(CONFIG_ARM64_ERRATUM_843419), y)
 KBUILD_CFLAGS_MODULE	+= -mcmodel=large
+LDFLAGS_vmlinux	+= --fix-cortex-a53-843419
 endif
 
 # Default value
