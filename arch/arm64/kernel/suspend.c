@@ -68,7 +68,11 @@ int cpu_suspend(unsigned long arg)
 	 */
 	if (!cpu_ops[cpu] || !cpu_ops[cpu]->cpu_suspend)
 		return -EOPNOTSUPP;
-	return cpu_ops[cpu]->cpu_suspend(arg);
+	/*
+	 * The back-ends of this kernel (mcpm, psci) are called with the CPU
+	 * state already saved, as finishers.
+	 */
+	return __cpu_suspend(arg, cpu_ops[cpu]->cpu_suspend);
 }
 
 /*
