@@ -3010,7 +3010,8 @@ woal_close(struct net_device *dev)
 		woal_stop_bg_scan(priv, MOAL_IOCTL_WAIT);
 		priv->bg_scan_start = MFALSE;
 		priv->bg_scan_reported = MFALSE;
-		cfg80211_sched_scan_stopped(priv->wdev->wiphy);
+		/* ndo_stop is called with the RTNL */
+		cfg80211_sched_scan_stopped_rtnl(priv->wdev->wiphy);
 		priv->sched_scanning = MFALSE;
 	}
 #endif
